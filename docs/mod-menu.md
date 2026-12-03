@@ -38,6 +38,8 @@ Teleport, Money, Info, Settings.
 - Accuracy slider 0–100 (`SET_PED_ACCURACY`)
 - Super jump (a `SET_ENTITY_VELOCITY` impulse, 4 m/s along the facing
   direction and 9 m/s up; there is no jump-height native in this build)
+- Flight (held velocity control using `SET_ENTITY_VELOCITY`; WASD moves along
+  the facing direction, Space rises and Ctrl descends; speed slider 2–20).
 
 **Vehicle** (the car the player is in)
 - Vehicle invincible (`SET_ENTITY_INVINCIBLE` + `SET_VEHICLE_STRONG`, held)
@@ -68,24 +70,22 @@ Teleport, Money, Info, Settings.
 **Spawn vehicle** — the game's nine vehicle cheats (7–15) plus a readout of
 whether the experimental spawner flag is on. See "Spawner" below.
 
-**Money** — read-only, for now
+**Money**
+- **Increase spendable cash**: choose an increase from $1,000 to $100,000 in
+  $1,000 steps. The action calls the game's ped-money setter, verifies its
+  getter, then requires exactly one combined-balance stat to increase by the
+  requested amount. If either readback fails, it restores the prior ped amount
+  and reports whether the rollback verified.
+- Spendable total readout uses the combined-balance stat when available.
 - **Probe cash rows** (read-only): logs the player's inventory id, the
   `currency_cash` row counts, the item record for rows 0–15 (raw bytes, via
   `_INVENTORY_GET_FULL_INVENTORY_ITEM_DATA`), the two out buffers of
   `INVENTORY_GET_INVENTORY_ITEM`, the child rows of
   `_INVENTORY_GET_INVENTORY_ITEM_CHILD`, and every money stat
   (`moneyownednowpocket` / `bank` / `combined` × the four owner
-  permutations) read with `STAT_ID_IS_VALID` + `STAT_ID_GET_INT`. Nothing is
-  written.
-- Cash (stat, read) readout from the probe.
-- **No cash is added by this build.** GTA VI stores the spendable balance as
-  the inventory item `currency_cash` in a money box (`wallet` /
-  `bank_checking`); the stats are only the game's mirrors of it (Save Garage
-  recomputes them from the item quantities). `SET_PED_MONEY` is loot cash, not
-  the wallet, and the stat setter is gone: writing a mirror would report a
-  change the game does not spend. The probe exists to find the item
-  quantity field, and an Add cash row returns only once an item write is
-  verified in a run.
+  permutations) read with `STAT_ID_IS_VALID` + `STAT_ID_GET_INT`. An invalid
+  inventory id is reported separately from an inventory that is simply not
+  ready. Nothing is written.
 
 **World**
 - Hour slider, Sunrise / Noon / Sunset / Midnight (`ClockSet`)
@@ -244,12 +244,11 @@ Natives used, with the hashes from modpapi/scripthook-vi's NativeDB for build
 
 ## Caveats
 
-- **Money is not writable in this build.** The probe only reads. The wallet
-  caps at $20,000 and the bank is tiered boxes (15k / 85k / 400k / 1.5M), so a
-  cash add has to target the right box, not a stat. The probe's log lines are
-  the data needed to locate the item quantity field; until an in-place item
-  write reads back exactly what it wrote, no Add cash row is offered and no
-  footer claims a balance change.
+- A money increase is reported as successful only when the ped-money getter
+  and one combined-balance stat both verify the requested change. On any
+  mismatch the action attempts to restore the previous ped amount; if the
+  rollback itself cannot be verified, the footer and log say to check the
+  balance.
 - **No tracking on cars** turns off lock-on/targeting for the car the player
   is in (`SET_VEHICLE_CAN_BE_TARGETTED` false). It does not touch the police
   wanted system; "Police ignore you" on the Player page does that.
@@ -270,6 +269,10 @@ Natives used, with the hashes from modpapi/scripthook-vi's NativeDB for build
   ammo, body armour, vehicle mod or colour support, no blob enumeration, no
   HUD hiding and no wanted setter beyond the slider. Those are absent rather
   than guessed at.
+- Companion/bodyguard spawning and wardrobe editing are not implemented.
+  Viper's examples depend on its own engine command and task context; this
+  standalone DLL has no verified equivalent, so those game calls are not
+  attempted.
 - Ped density is applied every frame while it is not 1.0; the native only
   lasts a frame, and the per-frame call goes through the title's deferred
   queue like everything else, so it is best-effort, not a hard guarantee.
@@ -280,6 +283,10 @@ Natives used, with the hashes from modpapi/scripthook-vi's NativeDB for build
   only switches to a weapon the ped already owns; the ids are joaat of the
   GTA-style weapon names. Super jump is a velocity impulse, not a jump-height
   setting, and can behave differently in interiors or while in a vehicle.
+- **Flight is unverified in-game and does not disable gravity.** It writes the
+  player's velocity each update using the existing resolved velocity native;
+  expect falling or other physics effects, especially when flight is toggled
+  off or the player is in a vehicle.
 - "No collision" is not full no-clip: the player can fall through geometry,
   but there is no per-frame fly controller. The velocity and coordinates the
   presets and panic reset touch are all game-owned values.
