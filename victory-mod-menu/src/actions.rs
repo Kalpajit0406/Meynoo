@@ -160,6 +160,7 @@ pub enum Hold {
     NoRagdoll,
     IgnoreEveryone,
     NoCollision,
+    Flight,
     Stamina,
     Seatbelt,
     InfiniteClip,
@@ -182,9 +183,11 @@ pub enum Slider {
     MaxWanted,
     Accuracy,
     MoveRate,
+    FlightSpeed,
     Gravity,
     TimeScale,
     Density,
+    CashIncrease,
 }
 
 /// Jenkins one-at-a-time hash, as the title hashes weather names (joaat).
@@ -383,6 +386,9 @@ pub enum Action {
     /// Read-only: log the player's inventory and stat cash data, and change
     /// nothing.
     ProbeCash,
+    /// Increase spendable cash by a bounded amount, verifying and rolling back
+    /// the change unless the combined balance reads back exactly.
+    IncreaseMoney(u32),
     /// Turn every held switch off and restore normal physics (panic reset).
     PanicReset,
     /// The "fun" preset: the harmless, visible trainer switches on.
@@ -395,6 +401,77 @@ pub enum Action {
     SelectWeapon(u32),
     /// A velocity impulse, for the super jump.
     SuperJump,
+    /// Keep a directional flight mode active.
+    SetFlight(bool),
+    /// Apply one flight-control update from the key watcher.
+    FlightMove,
+}
+
+fn valid_cash_increase(amount: u32) -> bool {
+    (crate::config::CASH_INCREASE_MIN..=crate::config::CASH_INCREASE_MAX).contains(&amount)
+        && amount % crate::config::CASH_INCREASE_STEP == 0
+}
+
+fn checked_cash_target(current: i32, increase: u32) -> Option<i32> {
+    if current < 0 || !valid_cash_increase(increase) {
+        return None;
+    }
+    current.checked_add(i32::try_from(increase).ok()?)
+}
+
+pub(crate) const FLIGHT_FORWARD: u32 = 1 << 0;
+pub(crate) const FLIGHT_BACKWARD: u32 = 1 << 1;
+pub(crate) const FLIGHT_LEFT: u32 = 1 << 2;
+pub(crate) const FLIGHT_RIGHT: u32 = 1 << 3;
+pub(crate) const FLIGHT_UP: u32 = 1 << 4;
+pub(crate) const FLIGHT_DOWN: u32 = 1 << 5;
+
+fn flight_velocity(forward: (f32, f32), input: u32, speed: f32) -> Option<(f32, f32, f32)> {
+    let (forward_x, forward_y) = forward;
+    if !forward_x.is_finite()
+        || !forward_y.is_finite()
+        || !speed.is_finite()
+        || !(crate::config::FLIGHT_SPEED_MIN as f32..=crate::config::FLIGHT_SPEED_MAX as f32)
+            .contains(&speed)
+    {
+        return None;
+    }
+    let heading_length = forward_x.hypot(forward_y);
+    if heading_length <= f32::EPSILON {
+        return None;
+    }
+    let forward = (forward_x / heading_length, forward_y / heading_length);
+    let right = (forward.1, -forward.0);
+    let mut x = 0.0;
+    let mut y = 0.0;
+    if input & FLIGHT_FORWARD != 0 {
+        x += forward.0;
+        y += forward.1;
+    }
+    if input & FLIGHT_BACKWARD != 0 {
+        x -= forward.0;
+        y -= forward.1;
+    }
+    if input & FLIGHT_LEFT != 0 {
+        x -= right.0;
+        y -= right.1;
+    }
+    if input & FLIGHT_RIGHT != 0 {
+        x += right.0;
+        y += right.1;
+    }
+    let length = x.hypot(y);
+    if length > 0.0 {
+        let scale = speed / length;
+        x *= scale;
+        y *= scale;
+    }
+    let vertical = match (input & FLIGHT_UP != 0, input & FLIGHT_DOWN != 0) {
+        (true, false) => speed,
+        (false, true) => -speed,
+        _ => 0.0,
+    };
+    Some((x, y, vertical))
 }
 
 /// The discriminant each action is stored under in the payload.
@@ -457,6 +534,9 @@ const PAYLOAD_BRING_VEHICLE: u32 = 57;
 const PAYLOAD_VEHICLE_TO_WAYPOINT: u32 = 58;
 const PAYLOAD_SELECT_WEAPON: u32 = 59;
 const PAYLOAD_SUPER_JUMP: u32 = 60;
+const PAYLOAD_CASH_INCREASE: u32 = 61;
+const PAYLOAD_SET_FLIGHT: u32 = 62;
+const PAYLOAD_FLIGHT_MOVE: u32 = 63;
 
 /// Eight `u32`s holding an action: the discriminant, then its arguments.
 pub fn encode_action(action: Action) -> [u32; 8] {
@@ -512,6 +592,15 @@ pub fn encode_action(action: Action) -> [u32; 8] {
         Action::RefillHealth => payload[0] = PAYLOAD_REFILL_HEALTH,
         Action::RepairVehicle => payload[0] = PAYLOAD_REPAIR_VEHICLE,
         Action::ProbeCash => payload[0] = PAYLOAD_CASH_PROBE,
+        Action::IncreaseMoney(amount) => {
+            payload[0] = PAYLOAD_CASH_INCREASE;
+            payload[1] = amount;
+        }
+        Action::SetFlight(on) => {
+            payload[0] = PAYLOAD_SET_FLIGHT;
+            payload[1] = u32::from(on);
+        }
+        Action::FlightMove => payload[0] = PAYLOAD_FLIGHT_MOVE,
         Action::PanicReset => payload[0] = PAYLOAD_PANIC_RESET,
         Action::FunState => payload[0] = PAYLOAD_FUN_STATE,
         Action::BringVehicle => payload[0] = PAYLOAD_BRING_VEHICLE,
@@ -658,6 +747,9 @@ pub fn decode_action(payload: &[u32; 8]) -> Option<Action> {
         PAYLOAD_REFILL_HEALTH => Action::RefillHealth,
         PAYLOAD_REPAIR_VEHICLE => Action::RepairVehicle,
         PAYLOAD_CASH_PROBE => Action::ProbeCash,
+        PAYLOAD_CASH_INCREASE => Action::IncreaseMoney(payload[1]),
+        PAYLOAD_SET_FLIGHT => Action::SetFlight(payload[1] != 0),
+        PAYLOAD_FLIGHT_MOVE => Action::FlightMove,
         PAYLOAD_PANIC_RESET => Action::PanicReset,
         PAYLOAD_FUN_STATE => Action::FunState,
         PAYLOAD_BRING_VEHICLE => Action::BringVehicle,
@@ -1330,6 +1422,23 @@ const NATIVE_SET_ENTITY_VELOCITY: u64 = 0x9169_2E90_E366_4484;
 #[cfg(windows)]
 const NATIVE_SET_CURRENT_PED_WEAPON: u64 = 0xAB68_83F3_5209_6D4D;
 
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InventoryIdResult {
+    Ready(i32),
+    NotReady,
+    Invalid(i32),
+}
+
+#[cfg(windows)]
+fn inventory_id_result(raw: u64) -> InventoryIdResult {
+    match raw as i32 {
+        id if id > 0 => InventoryIdResult::Ready(id),
+        0 => InventoryIdResult::NotReady,
+        invalid => InventoryIdResult::Invalid(invalid),
+    }
+}
+
 /// The stat id the natives take: two 64-bit hashes. The struct is ours, so
 /// its pointer is stable for the duration of the call.
 #[cfg(windows)]
@@ -1790,6 +1899,8 @@ static LAST_WANTED: AtomicU32 = AtomicU32::new(u32::MAX);
 /// The cash last set or read; `u32::MAX` is "not known yet".
 #[cfg(windows)]
 static LAST_CASH: AtomicU32 = AtomicU32::new(u32::MAX);
+#[cfg(windows)]
+static FLIGHT_INPUT: AtomicU32 = AtomicU32::new(0);
 
 /// The switches held down by the menu.
 #[cfg(windows)]
@@ -1804,6 +1915,7 @@ struct Held {
     no_ragdoll: bool,
     ignore_everyone: bool,
     no_collision: bool,
+    flight: bool,
     stamina: bool,
     seatbelt: bool,
     infinite_clip: bool,
@@ -1828,6 +1940,7 @@ static HELD: Mutex<Held> = Mutex::new(Held {
     no_ragdoll: false,
     ignore_everyone: false,
     no_collision: false,
+    flight: false,
     stamina: false,
     seatbelt: false,
     infinite_clip: false,
@@ -1943,6 +2056,21 @@ fn world_position(natives: Option<&Natives>) -> Option<(f32, f32, f32)> {
     Some((x, y, z))
 }
 
+#[cfg(windows)]
+fn set_entity_velocity(natives: &Natives, entity: (u64, u64), velocity: (f32, f32, f32)) -> bool {
+    let (x, y, z) = velocity;
+    let packed = u64::from(x.to_bits()) | (u64::from(y.to_bits()) << 32);
+    // SAFETY: the handler was found by hash; the entity reference and the
+    // velocity vector are its arguments, and the call runs on the title thread.
+    unsafe {
+        invoke(
+            natives.set_entity_velocity,
+            &[entity.0, entity.1, packed, bits(z)],
+        )
+    }
+    .is_some()
+}
+
 /// Whether an entity reference the game gave is a real one (a zero GUID is
 /// not).
 #[cfg(windows)]
@@ -2010,10 +2138,7 @@ fn bits(value: f32) -> u64 {
 
 /// Any entity's position, from its native reference.
 #[cfg(windows)]
-fn entity_position(
-    natives: Option<&Natives>,
-    (e0, e1): (u64, u64),
-) -> Option<(f32, f32, f32)> {
+fn entity_position(natives: Option<&Natives>, (e0, e1): (u64, u64)) -> Option<(f32, f32, f32)> {
     let handler = natives?.get_entity_coords?;
     // SAFETY: the reference is the game's own, the `1` the "alive" flag, and
     // the call runs on the title's thread.
@@ -2086,7 +2211,7 @@ fn stat_int(natives: &Natives, base: u32, perm: u32) -> Option<i32> {
 /// Every combination is logged once, so a miss leaves evidence in the log.
 #[cfg(windows)]
 fn cash_stat(natives: &Natives) -> Option<(u32, u32, i32)> {
-    for base in [STAT_MONEY_POCKET, STAT_MONEY_BANK, STAT_MONEY_COMBINED] {
+    for base in [STAT_MONEY_COMBINED, STAT_MONEY_POCKET, STAT_MONEY_BANK] {
         for perm in STAT_PERMS {
             let valid = stat_valid(natives, base, perm);
             let value = valid.then(|| stat_int(natives, base, perm)).flatten();
@@ -2104,12 +2229,137 @@ fn cash_stat(natives: &Natives) -> Option<(u32, u32, i32)> {
     None
 }
 
+#[cfg(windows)]
+fn combined_cash_stats(natives: &Natives) -> Vec<(u32, i32)> {
+    STAT_PERMS
+        .into_iter()
+        .filter_map(|perm| {
+            stat_valid(natives, STAT_MONEY_COMBINED, perm)
+                .then(|| stat_int(natives, STAT_MONEY_COMBINED, perm))
+                .flatten()
+                .map(|value| (perm, value))
+        })
+        .collect()
+}
+
+fn exact_cash_stat_increase(
+    before: &[(u32, i32)],
+    after: &[(u32, i32)],
+    amount: u32,
+) -> Option<(u32, i32)> {
+    if before.len() != after.len() {
+        return None;
+    }
+    let mut changed = None;
+    for (&(before_perm, before_value), &(after_perm, after_value)) in before.iter().zip(after) {
+        if before_perm != after_perm {
+            return None;
+        }
+        if before_value == after_value {
+            continue;
+        }
+        if checked_cash_target(before_value, amount) != Some(after_value) || changed.is_some() {
+            return None;
+        }
+        changed = Some((after_perm, after_value));
+    }
+    changed
+}
+
+#[cfg(windows)]
+fn ped_money(natives: &Natives, (p0, p1): (u64, u64)) -> Option<i32> {
+    let ret = unsafe { invoke(natives.get_ped_money, &[p0, p1]) }?;
+    let amount = ret[0] as i32;
+    (amount >= 0).then_some(amount)
+}
+
+#[cfg(windows)]
+fn write_ped_money(natives: &Natives, (p0, p1): (u64, u64), amount: i32) -> bool {
+    let Some(handler) = natives.set_ped_money else {
+        return false;
+    };
+    let mut ret = [0u64; 4];
+    // SAFETY: the handler was found by hash; the player reference and
+    // nonnegative amount are the native's arguments.
+    unsafe { call_native(handler, &[p0, p1, u64::from(amount as u32)], &mut ret) };
+    true
+}
+
+#[cfg(windows)]
+fn rollback_ped_money(
+    natives: &Natives,
+    ped: (u64, u64),
+    original_ped: i32,
+    original_stats: &[(u32, i32)],
+) -> bool {
+    write_ped_money(natives, ped, original_ped)
+        && ped_money(natives, ped) == Some(original_ped)
+        && combined_cash_stats(natives) == original_stats
+}
+
+#[cfg(windows)]
+fn increase_spendable_cash(natives: Option<&Natives>, amount: u32) -> String {
+    if !valid_cash_increase(amount) {
+        return "INVALID CASH INCREASE".to_owned();
+    }
+    let Some(natives) = natives else {
+        return "NATIVES NOT FOUND".to_owned();
+    };
+    let Some(ped) = ped_ref(Some(natives)) else {
+        return "NO PLAYER YET".to_owned();
+    };
+    if natives.set_ped_money.is_none() || natives.get_ped_money.is_none() {
+        return "PED MONEY NATIVES NOT FOUND".to_owned();
+    }
+    let before_stats = combined_cash_stats(natives);
+    if before_stats.is_empty() {
+        return "COMBINED BALANCE NOT FOUND".to_owned();
+    }
+    if !before_stats
+        .iter()
+        .any(|(_, value)| checked_cash_target(*value, amount).is_some())
+    {
+        return "COMBINED BALANCE OUT OF RANGE".to_owned();
+    }
+    let Some(ped_before) = ped_money(natives, ped) else {
+        return "PED CASH READ FAILED".to_owned();
+    };
+    let Some(ped_after) = checked_cash_target(ped_before, amount) else {
+        return "PED CASH OUT OF RANGE".to_owned();
+    };
+    if !write_ped_money(natives, ped, ped_after) {
+        return "PED MONEY SETTER NOT FOUND".to_owned();
+    }
+    if ped_money(natives, ped) != Some(ped_after) {
+        if rollback_ped_money(natives, ped, ped_before, &before_stats) {
+            return "CASH WRITE DID NOT VERIFY; ROLLED BACK".to_owned();
+        }
+        return "CASH ROLLBACK FAILED; CHECK BALANCE".to_owned();
+    }
+    let after_stats = combined_cash_stats(natives);
+    if let Some((_, total_after)) = exact_cash_stat_increase(&before_stats, &after_stats, amount) {
+        LAST_CASH.store(total_after as u32, Ordering::Relaxed);
+        crate::hooks::log_line(&format!(
+            "cash increase verified: +{amount}, combined stat {total_after}"
+        ));
+        return format!("CASH +${amount} (TOTAL ${total_after})");
+    }
+    if rollback_ped_money(natives, ped, ped_before, &before_stats) {
+        crate::hooks::log_line(&format!(
+            "cash increase did not change exactly one combined stat by {amount}; rolled back"
+        ));
+        return "WALLET/BANK NOT UPDATED; ROLLED BACK".to_owned();
+    }
+    crate::hooks::log_line("cash increase rollback did not verify; check balance");
+    "CASH ROLLBACK FAILED; CHECK BALANCE".to_owned()
+}
+
 /// Whether `len` bytes at `at` are committed, readable memory, so the probe
 /// can dump a pointer the game returned without risking a fault.
 #[cfg(windows)]
 fn readable(at: usize, len: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
-        MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
     };
     if at < 0x1_0000 || len == 0 {
         return false;
@@ -2177,13 +2427,7 @@ fn stat_label(base: u32) -> &'static str {
 
 /// Moves any entity to a point, and says whether the native was there.
 #[cfg(windows)]
-fn teleport_entity(
-    natives: &Natives,
-    (e0, e1): (u64, u64),
-    x: f32,
-    y: f32,
-    z: f32,
-) -> bool {
+fn teleport_entity(natives: &Natives, (e0, e1): (u64, u64), x: f32, y: f32, z: f32) -> bool {
     let Some(handler) = natives.set_entity_coords else {
         return false;
     };
@@ -2205,13 +2449,7 @@ fn teleport_entity(
 
 /// The closest vehicle to a point within `radius` metres, or `None`.
 #[cfg(windows)]
-fn closest_vehicle(
-    natives: &Natives,
-    x: f32,
-    y: f32,
-    z: f32,
-    radius: f32,
-) -> Option<(u64, u64)> {
+fn closest_vehicle(natives: &Natives, x: f32, y: f32, z: f32, radius: f32) -> Option<(u64, u64)> {
     let handler = natives.get_closest_vehicle?;
     let args = [
         u64::from(f32::to_bits(x)) | (u64::from(f32::to_bits(y)) << 32),
@@ -2240,6 +2478,8 @@ fn clear_holds() {
     held.no_ragdoll = false;
     held.ignore_everyone = false;
     held.no_collision = false;
+    held.flight = false;
+    FLIGHT_INPUT.store(0, Ordering::Relaxed);
     held.stamina = false;
     held.seatbelt = false;
     held.infinite_clip = false;
@@ -2561,16 +2801,12 @@ unsafe fn perform(action: Action) -> String {
             if let Some(handler) = natives.set_vehicle_body_health {
                 // SAFETY: the handler was found by hash; the vehicle and a
                 // full body health are its arguments.
-                unsafe {
-                    call_native(handler, &[v0, v1, u64::from(1000f32.to_bits())], &mut ret)
-                };
+                unsafe { call_native(handler, &[v0, v1, u64::from(1000f32.to_bits())], &mut ret) };
                 repaired = true;
             }
             if let Some(handler) = natives.set_vehicle_engine_health {
                 // SAFETY: as above, for the engine.
-                unsafe {
-                    call_native(handler, &[v0, v1, u64::from(1000f32.to_bits())], &mut ret)
-                };
+                unsafe { call_native(handler, &[v0, v1, u64::from(1000f32.to_bits())], &mut ret) };
                 repaired = true;
             }
             if repaired {
@@ -2579,7 +2815,9 @@ unsafe fn perform(action: Action) -> String {
                 "REPAIR NOT FOUND".to_owned()
             }
         }
+        Action::IncreaseMoney(amount) => increase_spendable_cash(natives, amount),
         Action::ProbeCash => {
+            LAST_CASH.store(u32::MAX, Ordering::Relaxed);
             let Some(natives) = natives else {
                 return "NATIVES NOT FOUND".to_owned();
             };
@@ -2594,16 +2832,22 @@ unsafe fn perform(action: Action) -> String {
             let Some(ret) = (unsafe { invoke(Some(get_inv), &[p0, p1]) }) else {
                 return "INVENTORY READ FAILED".to_owned();
             };
-            let inv = ret[0] as i32;
-            // A zero or negative inventory id means the player is not in the
-            // world yet (or the native answered nothing); calling the row
-            // natives with it is what would fault, so stop here.
-            if inv <= 0 {
-                crate::hooks::log_line(&format!(
-                    "inventory probe: no usable inventory id (ret {ret:?})"
-                ));
-                return "INVENTORY NOT READY".to_owned();
-            }
+            let inv = match inventory_id_result(ret[0]) {
+                InventoryIdResult::Ready(inv) => inv,
+                InventoryIdResult::NotReady => {
+                    crate::hooks::log_line(&format!(
+                        "inventory probe: no inventory id (ret {ret:?})"
+                    ));
+                    return "INVENTORY NOT READY".to_owned();
+                }
+                InventoryIdResult::Invalid(code) => {
+                    let code = code as u32;
+                    crate::hooks::log_line(&format!(
+                        "inventory probe: invalid inventory result {code:#010x} (ret {ret:?})"
+                    ));
+                    return format!("INVALID INVENTORY RESULT {code:#010x}");
+                }
+            };
             let cash = u64::from(joaat(b"currency_cash"));
             crate::hooks::log_line(&format!(
                 "inventory probe: inventory {inv}, currency_cash {cash:#x}, ret {ret:?}"
@@ -2612,9 +2856,7 @@ unsafe fn perform(action: Action) -> String {
                 for owned in [0u64, 1] {
                     // SAFETY: the handler was found by hash; its inventory, item
                     // id and "owned" flag are its arguments.
-                    let counted = unsafe {
-                        invoke(Some(count), &[inv as u64, cash, owned])
-                    };
+                    let counted = unsafe { invoke(Some(count), &[inv as u64, cash, owned]) };
                     crate::hooks::log_line(&format!(
                         "inventory probe: currency_cash rows (owned={owned}): {:?}",
                         counted.map(|r| r[0])
@@ -2625,9 +2867,7 @@ unsafe fn perform(action: Action) -> String {
                 for index in 0..16u64 {
                     // SAFETY: the handler was found by hash; the inventory and
                     // the row index are its arguments.
-                    let Some(record) = (unsafe {
-                        invoke(Some(data), &[inv as u64, index])
-                    }) else {
+                    let Some(record) = (unsafe { invoke(Some(data), &[inv as u64, index]) }) else {
                         break;
                     };
                     let at = record[0] as usize;
@@ -2644,9 +2884,7 @@ unsafe fn perform(action: Action) -> String {
                 let a2 = out2.as_mut_ptr() as u64;
                 // SAFETY: the handler was found by hash; the two out buffers
                 // are our own live locals, large enough for 64 cells each.
-                let read = unsafe {
-                    invoke(Some(get_item), &[inv as u64, a1, a2, 0])
-                };
+                let read = unsafe { invoke(Some(get_item), &[inv as u64, a1, a2, 0]) };
                 crate::hooks::log_line(&format!(
                     "inventory probe: get item ret {:?} out1 {:?} out2 {:?}",
                     read.map(|r| r[0]),
@@ -2660,9 +2898,8 @@ unsafe fn perform(action: Action) -> String {
                     let ptr = out.as_mut_ptr() as u64;
                     // SAFETY: the handler was found by hash; the out buffer is
                     // ours and large enough for 64 cells.
-                    let read = unsafe {
-                        invoke(Some(child), &[inv as u64, 0, index as i32 as u64, ptr])
-                    };
+                    let read =
+                        unsafe { invoke(Some(child), &[inv as u64, 0, index as i32 as u64, ptr]) };
                     crate::hooks::log_line(&format!(
                         "inventory probe: child {index} ret {:?} out {:?}",
                         read.map(|r| r[0]),
@@ -2671,13 +2908,23 @@ unsafe fn perform(action: Action) -> String {
                 }
             }
             match cash_stat(natives) {
-                Some((base, perm, value)) => {
+                Some((STAT_MONEY_COMBINED, perm, value)) => {
                     LAST_CASH.store(value as u32, Ordering::Relaxed);
                     crate::hooks::log_line(&format!(
                         "inventory probe: stat {} perm {perm:#x} reads {value}",
+                        stat_label(STAT_MONEY_COMBINED)
+                    ));
+                    format!("CASH PROBE LOGGED (inv {inv}, total {value})")
+                }
+                Some((base, perm, value)) => {
+                    crate::hooks::log_line(&format!(
+                        "inventory probe: stat {} perm {perm:#x} reads {value}; no combined stat",
                         stat_label(base)
                     ));
-                    format!("CASH PROBE LOGGED (inv {inv}, stat {value})")
+                    format!(
+                        "CASH PROBE LOGGED (inv {inv}, {} stat only)",
+                        stat_label(base)
+                    )
                 }
                 None => format!("CASH PROBE LOGGED (inv {inv}, no stat)"),
             }
@@ -2717,12 +2964,16 @@ unsafe fn perform(action: Action) -> String {
             };
             // SAFETY: the handler was found by hash; visible is the inverse
             // of "invisible".
-            let Some(_) = (unsafe {
-                invoke(natives.set_entity_visible, &[p0, p1, u64::from(!on)])
-            }) else {
+            let Some(_) =
+                (unsafe { invoke(natives.set_entity_visible, &[p0, p1, u64::from(!on)]) })
+            else {
                 return "VISIBILITY NOT FOUND".to_owned();
             };
-            if on { "INVISIBLE".to_owned() } else { "VISIBLE".to_owned() }
+            if on {
+                "INVISIBLE".to_owned()
+            } else {
+                "VISIBLE".to_owned()
+            }
         }
         Action::SetNoRagdoll(on) => {
             let Some(natives) = natives else {
@@ -2733,12 +2984,16 @@ unsafe fn perform(action: Action) -> String {
             };
             // SAFETY: the handler was found by hash; "can ragdoll" is the
             // inverse of "no ragdoll".
-            let Some(_) = (unsafe {
-                invoke(natives.set_ped_can_ragdoll, &[p0, p1, u64::from(!on)])
-            }) else {
+            let Some(_) =
+                (unsafe { invoke(natives.set_ped_can_ragdoll, &[p0, p1, u64::from(!on)]) })
+            else {
                 return "RAGDOLL SWITCH NOT FOUND".to_owned();
             };
-            if on { "NO RAGDOLL".to_owned() } else { "RAGDOLL ON".to_owned() }
+            if on {
+                "NO RAGDOLL".to_owned()
+            } else {
+                "RAGDOLL ON".to_owned()
+            }
         }
         Action::SetIgnored(on) => {
             let Some(natives) = natives else {
@@ -2749,12 +3004,16 @@ unsafe fn perform(action: Action) -> String {
             };
             // SAFETY: the handler was found by hash; the ped and the flag are
             // its arguments.
-            let Some(_) = (unsafe {
-                invoke(natives.set_everyone_ignore_player, &[p0, p1, u64::from(on)])
-            }) else {
+            let Some(_) =
+                (unsafe { invoke(natives.set_everyone_ignore_player, &[p0, p1, u64::from(on)]) })
+            else {
                 return "IGNORE SWITCH NOT FOUND".to_owned();
             };
-            if on { "EVERYONE IGNORES YOU".to_owned() } else { "EVERYONE SEES YOU".to_owned() }
+            if on {
+                "EVERYONE IGNORES YOU".to_owned()
+            } else {
+                "EVERYONE SEES YOU".to_owned()
+            }
         }
         Action::SetNoCollision(on) => {
             let Some(natives) = natives else {
@@ -2766,11 +3025,18 @@ unsafe fn perform(action: Action) -> String {
             // SAFETY: the handler was found by hash; collision is the inverse
             // of "no collision", then the two extra flags.
             let Some(_) = (unsafe {
-                invoke(natives.set_entity_collision, &[p0, p1, u64::from(!on), 0, 0])
+                invoke(
+                    natives.set_entity_collision,
+                    &[p0, p1, u64::from(!on), 0, 0],
+                )
             }) else {
                 return "COLLISION SWITCH NOT FOUND".to_owned();
             };
-            if on { "NO COLLISION".to_owned() } else { "COLLISION ON".to_owned() }
+            if on {
+                "NO COLLISION".to_owned()
+            } else {
+                "COLLISION ON".to_owned()
+            }
         }
         Action::SetMoveRate(rate) => {
             let Some(natives) = natives else {
@@ -2781,9 +3047,9 @@ unsafe fn perform(action: Action) -> String {
             };
             let rate = rate.clamp(1.0, 2.0);
             // SAFETY: the handler was found by hash; the rate is in range.
-            let Some(_) = (unsafe {
-                invoke(natives.set_ped_move_rate_override, &[p0, p1, bits(rate)])
-            }) else {
+            let Some(_) =
+                (unsafe { invoke(natives.set_ped_move_rate_override, &[p0, p1, bits(rate)]) })
+            else {
                 return "RUN SPEED NOT FOUND".to_owned();
             };
             format!("RUN SPEED {rate:.1}x")
@@ -2797,9 +3063,8 @@ unsafe fn perform(action: Action) -> String {
             };
             let value = value.clamp(0, 100);
             // SAFETY: the handler was found by hash; the value is 0-100.
-            let Some(_) = (unsafe {
-                invoke(natives.set_ped_accuracy, &[p0, p1, value as u64])
-            }) else {
+            let Some(_) = (unsafe { invoke(natives.set_ped_accuracy, &[p0, p1, value as u64]) })
+            else {
                 return "ACCURACY NOT FOUND".to_owned();
             };
             format!("ACCURACY {value}")
@@ -2812,8 +3077,7 @@ unsafe fn perform(action: Action) -> String {
                 return "NO PLAYER YET".to_owned();
             };
             // SAFETY: the handler was found by hash; the ped is its argument.
-            let Some(_) = (unsafe { invoke(natives.clear_ped_blood_damage, &[p0, p1]) })
-            else {
+            let Some(_) = (unsafe { invoke(natives.clear_ped_blood_damage, &[p0, p1]) }) else {
                 return "CLEAN NOT FOUND".to_owned();
             };
             "CLEANED UP".to_owned()
@@ -2821,7 +3085,10 @@ unsafe fn perform(action: Action) -> String {
         Action::SetMaxWanted(level) => {
             let level = level.clamp(0, 5);
             let Some(_) = (unsafe {
-                invoke(natives.and_then(|n| n.set_max_wanted_level), &[level as u64])
+                invoke(
+                    natives.and_then(|n| n.set_max_wanted_level),
+                    &[level as u64],
+                )
             }) else {
                 return "MAX WANTED NOT FOUND".to_owned();
             };
@@ -2838,9 +3105,8 @@ unsafe fn perform(action: Action) -> String {
                 .map_or(100.0, |ret| f32::from_bits(ret[0] as u32));
             // SAFETY: the handler was found by hash; the ped and the ceiling
             // are its arguments.
-            let Some(_) = (unsafe {
-                invoke(natives.restore_ped_stamina, &[p0, p1, bits(max)])
-            }) else {
+            let Some(_) = (unsafe { invoke(natives.restore_ped_stamina, &[p0, p1, bits(max)]) })
+            else {
                 return "STAMINA NOT FOUND".to_owned();
             };
             "STAMINA FULL".to_owned()
@@ -2854,9 +3120,9 @@ unsafe fn perform(action: Action) -> String {
             };
             // SAFETY: the handler was found by hash; the vehicle and the
             // three flags are its arguments.
-            let Some(_) = (unsafe {
-                invoke(natives.set_vehicle_on_ground_properly, &[v0, v1, 1, 0, 1])
-            }) else {
+            let Some(_) =
+                (unsafe { invoke(natives.set_vehicle_on_ground_properly, &[v0, v1, 1, 0, 1]) })
+            else {
                 return "FLIP NOT FOUND".to_owned();
             };
             "CAR UPRIGHTED".to_owned()
@@ -2870,9 +3136,9 @@ unsafe fn perform(action: Action) -> String {
             };
             // SAFETY: the handler was found by hash; the vehicle, a forward
             // speed and the instant flag are its arguments.
-            let Some(_) = (unsafe {
-                invoke(natives.set_vehicle_forward_speed, &[v0, v1, bits(45.0), 1])
-            }) else {
+            let Some(_) =
+                (unsafe { invoke(natives.set_vehicle_forward_speed, &[v0, v1, bits(45.0), 1]) })
+            else {
                 return "SPEED NOT FOUND".to_owned();
             };
             // SAFETY: the top-speed modifier for the same vehicle.
@@ -2888,9 +3154,8 @@ unsafe fn perform(action: Action) -> String {
             };
             // SAFETY: the handler was found by hash; zero forward speed stops
             // the car.
-            let Some(_) = (unsafe {
-                invoke(natives.set_vehicle_forward_speed, &[v0, v1, 0, 1])
-            }) else {
+            let Some(_) = (unsafe { invoke(natives.set_vehicle_forward_speed, &[v0, v1, 0, 1]) })
+            else {
                 return "SPEED NOT FOUND".to_owned();
             };
             "CAR STOPPED".to_owned()
@@ -2905,11 +3170,18 @@ unsafe fn perform(action: Action) -> String {
             // SAFETY: the handler was found by hash; the flags keep the car
             // from restarting itself.
             let Some(_) = (unsafe {
-                invoke(natives.set_vehicle_engine_on, &[v0, v1, u64::from(on), 1, 0])
+                invoke(
+                    natives.set_vehicle_engine_on,
+                    &[v0, v1, u64::from(on), 1, 0],
+                )
             }) else {
                 return "ENGINE SWITCH NOT FOUND".to_owned();
             };
-            if on { "ENGINE ON".to_owned() } else { "ENGINE OFF".to_owned() }
+            if on {
+                "ENGINE ON".to_owned()
+            } else {
+                "ENGINE OFF".to_owned()
+            }
         }
         Action::SetDoorsLocked(on) => {
             let Some(natives) = natives else {
@@ -2927,7 +3199,11 @@ unsafe fn perform(action: Action) -> String {
             }) else {
                 return "DOOR LOCK NOT FOUND".to_owned();
             };
-            if on { "DOORS LOCKED".to_owned() } else { "DOORS UNLOCKED".to_owned() }
+            if on {
+                "DOORS LOCKED".to_owned()
+            } else {
+                "DOORS UNLOCKED".to_owned()
+            }
         }
         Action::SetLights(on) => {
             let Some(natives) = natives else {
@@ -2937,12 +3213,15 @@ unsafe fn perform(action: Action) -> String {
                 return "NOT IN A VEHICLE".to_owned();
             };
             // SAFETY: the handler was found by hash; 1 on, 0 off.
-            let Some(_) = (unsafe {
-                invoke(natives.set_vehicle_lights, &[v0, v1, u64::from(on)])
-            }) else {
+            let Some(_) = (unsafe { invoke(natives.set_vehicle_lights, &[v0, v1, u64::from(on)]) })
+            else {
                 return "LIGHTS NOT FOUND".to_owned();
             };
-            if on { "LIGHTS ON".to_owned() } else { "LIGHTS OFF".to_owned() }
+            if on {
+                "LIGHTS ON".to_owned()
+            } else {
+                "LIGHTS OFF".to_owned()
+            }
         }
         Action::SetFullBeam(on) => {
             let Some(natives) = natives else {
@@ -2952,12 +3231,16 @@ unsafe fn perform(action: Action) -> String {
                 return "NOT IN A VEHICLE".to_owned();
             };
             // SAFETY: the handler was found by hash; the flag is its argument.
-            let Some(_) = (unsafe {
-                invoke(natives.set_vehicle_fullbeam, &[v0, v1, u64::from(on)])
-            }) else {
+            let Some(_) =
+                (unsafe { invoke(natives.set_vehicle_fullbeam, &[v0, v1, u64::from(on)]) })
+            else {
                 return "FULL BEAM NOT FOUND".to_owned();
             };
-            if on { "FULL BEAM".to_owned() } else { "BEAM NORMAL".to_owned() }
+            if on {
+                "FULL BEAM".to_owned()
+            } else {
+                "BEAM NORMAL".to_owned()
+            }
         }
         Action::SetHazards(on) => {
             let Some(natives) = natives else {
@@ -2975,7 +3258,11 @@ unsafe fn perform(action: Action) -> String {
             }) else {
                 return "HAZARDS NOT FOUND".to_owned();
             };
-            if on { "HAZARDS ON".to_owned() } else { "HAZARDS OFF".to_owned() }
+            if on {
+                "HAZARDS ON".to_owned()
+            } else {
+                "HAZARDS OFF".to_owned()
+            }
         }
         Action::CleanVehicle => {
             let Some(natives) = natives else {
@@ -2985,9 +3272,8 @@ unsafe fn perform(action: Action) -> String {
                 return "NOT IN A VEHICLE".to_owned();
             };
             // SAFETY: the handler was found by hash; zero dirt is clean.
-            let Some(_) = (unsafe {
-                invoke(natives.set_vehicle_dirt_level, &[v0, v1, bits(0.0)])
-            }) else {
+            let Some(_) = (unsafe { invoke(natives.set_vehicle_dirt_level, &[v0, v1, bits(0.0)]) })
+            else {
                 return "DIRT NOT FOUND".to_owned();
             };
             "CAR CLEANED".to_owned()
@@ -3000,12 +3286,15 @@ unsafe fn perform(action: Action) -> String {
                 return "NOT IN A VEHICLE".to_owned();
             };
             // SAFETY: the handler was found by hash; the flag is its argument.
-            let Some(_) = (unsafe {
-                invoke(natives.set_vehicle_alarm, &[v0, v1, u64::from(on)])
-            }) else {
+            let Some(_) = (unsafe { invoke(natives.set_vehicle_alarm, &[v0, v1, u64::from(on)]) })
+            else {
                 return "ALARM NOT FOUND".to_owned();
             };
-            if on { "ALARM ON".to_owned() } else { "ALARM OFF".to_owned() }
+            if on {
+                "ALARM ON".to_owned()
+            } else {
+                "ALARM OFF".to_owned()
+            }
         }
         Action::SetUndriveable(on) => {
             let Some(natives) = natives else {
@@ -3015,12 +3304,16 @@ unsafe fn perform(action: Action) -> String {
                 return "NOT IN A VEHICLE".to_owned();
             };
             // SAFETY: the handler was found by hash; the flag is its argument.
-            let Some(_) = (unsafe {
-                invoke(natives.set_vehicle_undriveable, &[v0, v1, u64::from(on)])
-            }) else {
+            let Some(_) =
+                (unsafe { invoke(natives.set_vehicle_undriveable, &[v0, v1, u64::from(on)]) })
+            else {
                 return "UNDRIVEABLE NOT FOUND".to_owned();
             };
-            if on { "CAR DISABLED".to_owned() } else { "CAR DRIVEABLE".to_owned() }
+            if on {
+                "CAR DISABLED".to_owned()
+            } else {
+                "CAR DRIVEABLE".to_owned()
+            }
         }
         Action::SetSeatbelt(on) => {
             let Some(natives) = natives else {
@@ -3041,7 +3334,11 @@ unsafe fn perform(action: Action) -> String {
             }) else {
                 return "SEATBELT NOT FOUND".to_owned();
             };
-            if on { "SEATBELT ON".to_owned() } else { "SEATBELT OFF".to_owned() }
+            if on {
+                "SEATBELT ON".to_owned()
+            } else {
+                "SEATBELT OFF".to_owned()
+            }
         }
         Action::EnterNearestVehicle => {
             let Some(natives) = natives else {
@@ -3108,18 +3405,18 @@ unsafe fn perform(action: Action) -> String {
         }
         Action::SetGravity(level) => {
             let level = level.clamp(0, 3);
-            let Some(_) = (unsafe {
-                invoke(natives.and_then(|n| n.set_gravity_level), &[level as u64])
-            }) else {
+            let Some(_) =
+                (unsafe { invoke(natives.and_then(|n| n.set_gravity_level), &[level as u64]) })
+            else {
                 return "GRAVITY NOT FOUND".to_owned();
             };
             format!("GRAVITY LEVEL {level}")
         }
         Action::SetTimeScale(scale) => {
             let scale = scale.clamp(0.5, 2.0);
-            let Some(_) = (unsafe {
-                invoke(natives.and_then(|n| n.set_time_scale), &[bits(scale)])
-            }) else {
+            let Some(_) =
+                (unsafe { invoke(natives.and_then(|n| n.set_time_scale), &[bits(scale)]) })
+            else {
                 return "GAME SPEED NOT FOUND".to_owned();
             };
             format!("GAME SPEED {scale:.2}x")
@@ -3133,7 +3430,11 @@ unsafe fn perform(action: Action) -> String {
             }) else {
                 return "STUNT JUMPS NOT FOUND".to_owned();
             };
-            if on { "STUNT JUMPS ON".to_owned() } else { "STUNT JUMPS OFF".to_owned() }
+            if on {
+                "STUNT JUMPS ON".to_owned()
+            } else {
+                "STUNT JUMPS OFF".to_owned()
+            }
         }
         Action::ClearArea => {
             let Some(natives) = natives else {
@@ -3208,12 +3509,16 @@ unsafe fn perform(action: Action) -> String {
             };
             // SAFETY: the handler was found by hash; the ped and the flag are
             // its arguments.
-            let Some(_) = (unsafe {
-                invoke(natives.set_ped_infinite_ammo_clip, &[p0, p1, u64::from(on)])
-            }) else {
+            let Some(_) =
+                (unsafe { invoke(natives.set_ped_infinite_ammo_clip, &[p0, p1, u64::from(on)]) })
+            else {
                 return "INFINITE CLIP NOT FOUND".to_owned();
             };
-            if on { "INFINITE CLIP".to_owned() } else { "NORMAL CLIP".to_owned() }
+            if on {
+                "INFINITE CLIP".to_owned()
+            } else {
+                "NORMAL CLIP".to_owned()
+            }
         }
         Action::PanicReset => {
             // A paused clock is a game byte, not a held flag, so it is put
@@ -3239,6 +3544,7 @@ unsafe fn perform(action: Action) -> String {
                         let _ = invoke(natives.set_entity_can_be_damaged, &[p0, p1, 1]);
                         let _ = invoke(natives.set_ped_infinite_ammo_clip, &[p0, p1, 0]);
                         let _ = invoke(natives.set_ped_can_be_knocked_off_vehicle, &[p0, p1, 1]);
+                        let _ = set_entity_velocity(natives, (p0, p1), (0.0, 0.0, 0.0));
                         let _ = invoke(natives.set_police_ignore_player, &[p0, p1, 0]);
                         let _ = invoke(natives.set_everyone_ignore_player, &[p0, p1, 0]);
                         let _ = invoke(natives.set_ped_can_ragdoll, &[p0, p1, 1]);
@@ -3322,12 +3628,50 @@ unsafe fn perform(action: Action) -> String {
             let hash = u64::from(joaat(name.as_bytes()));
             // SAFETY: the handler was found by hash; the ped reference, the
             // weapon id, the equip flag and the left-hand flag are its args.
-            let Some(_) = (unsafe {
-                invoke(natives.set_current_ped_weapon, &[p0, p1, hash, 1, 0])
-            }) else {
+            let Some(_) =
+                (unsafe { invoke(natives.set_current_ped_weapon, &[p0, p1, hash, 1, 0]) })
+            else {
                 return "WEAPON SELECT NOT FOUND".to_owned();
             };
             format!("WEAPON {label} (if owned)")
+        }
+        Action::SetFlight(on) => {
+            if on && natives.map_or(true, |n| n.set_entity_velocity.is_none()) {
+                HELD.lock().unwrap_or_else(|e| e.into_inner()).flight = false;
+                return "FLIGHT VELOCITY NOT FOUND".to_owned();
+            }
+            if !on {
+                FLIGHT_INPUT.store(0, Ordering::Relaxed);
+                if let (Some(natives), Some(ped)) = (natives, ped_ref(natives)) {
+                    let _ = set_entity_velocity(natives, ped, (0.0, 0.0, 0.0));
+                }
+            }
+            if on {
+                "FLIGHT ON (WASD, SPACE, CTRL)".to_owned()
+            } else {
+                "FLIGHT OFF".to_owned()
+            }
+        }
+        Action::FlightMove => {
+            if !hold(Hold::Flight) {
+                return String::new();
+            }
+            let Some(natives) = natives else {
+                return String::new();
+            };
+            let Some(ped) = ped_ref(Some(natives)) else {
+                return String::new();
+            };
+            let Some((forward_x, forward_y, _)) = forward(places) else {
+                return String::new();
+            };
+            let input = FLIGHT_INPUT.load(Ordering::Relaxed);
+            let speed = crate::config::get().flight_speed as f32;
+            let Some(velocity) = flight_velocity((forward_x, forward_y), input, speed) else {
+                return String::new();
+            };
+            let _ = set_entity_velocity(natives, ped, velocity);
+            String::new()
         }
         Action::SuperJump => {
             let Some(natives) = natives else {
@@ -3339,14 +3683,9 @@ unsafe fn perform(action: Action) -> String {
             let (fx, fy, _) = forward(places).unwrap_or((0.0, 1.0, 0.0));
             let vx = fx * 4.0;
             let vy = fy * 4.0;
-            let packed = u64::from(f32::to_bits(vx)) | (u64::from(f32::to_bits(vy)) << 32);
-            // SAFETY: the handler was found by hash; the ped and the velocity
-            // vector are its arguments.
-            let Some(_) = (unsafe {
-                invoke(natives.set_entity_velocity, &[p0, p1, packed, bits(9.0)])
-            }) else {
+            if !set_entity_velocity(natives, (p0, p1), (vx, vy, 9.0)) {
                 return "VELOCITY NOT FOUND".to_owned();
-            };
+            }
             "SUPER JUMP".to_owned()
         }
         Action::WaypointTeleport => {
@@ -3362,7 +3701,9 @@ unsafe fn perform(action: Action) -> String {
             "TELEPORTED TO WAYPOINT".to_owned()
         }
         Action::SaveSlot(n) => {
-            let Some(index) = (n >= 0).then_some(n as usize).filter(|i| *i < crate::config::SLOTS)
+            let Some(index) = (n >= 0)
+                .then_some(n as usize)
+                .filter(|i| *i < crate::config::SLOTS)
             else {
                 return "BAD SLOT".to_owned();
             };
@@ -3375,7 +3716,9 @@ unsafe fn perform(action: Action) -> String {
             format!("SLOT {} SAVED", index + 1)
         }
         Action::LoadSlot(n) => {
-            let Some(index) = (n >= 0).then_some(n as usize).filter(|i| *i < crate::config::SLOTS)
+            let Some(index) = (n >= 0)
+                .then_some(n as usize)
+                .filter(|i| *i < crate::config::SLOTS)
             else {
                 return "BAD SLOT".to_owned();
             };
@@ -3422,6 +3765,9 @@ unsafe extern "C" fn closure_call(data: *mut u32) {
     // SAFETY: the action runs on the title's thread, through the title's own
     // functions, as the queue requires.
     let message = unsafe { perform(action) };
+    if matches!(action, Action::FlightMove) {
+        return;
+    }
     crate::hooks::log_line(&format!("action {} -> {message}", action.describe()));
     *LAST.lock().unwrap_or_else(|e| e.into_inner()) = message;
 }
@@ -3497,6 +3843,15 @@ fn refresh() {
             queue.push_back(Action::SetDensity(density));
         }
     }
+    if HELD.lock().unwrap_or_else(|e| e.into_inner()).flight {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if !queue
+            .iter()
+            .any(|action| matches!(action, Action::FlightMove))
+        {
+            queue.push_back(Action::FlightMove);
+        }
+    }
     let Some(places) = PLACES.get() else {
         return;
     };
@@ -3526,13 +3881,16 @@ fn apply_holds() {
     let wanted: Vec<Action> = [
         held.invincible.then_some(Action::SetInvincible(true)),
         held.police_ignore.then_some(Action::SetPoliceIgnore(true)),
-        held.vehicle_invincible.then_some(Action::SetVehicleInvincible(true)),
-        held.no_tracking.then_some(Action::SetVehicleNoTracking(true)),
+        held.vehicle_invincible
+            .then_some(Action::SetVehicleInvincible(true)),
+        held.no_tracking
+            .then_some(Action::SetVehicleNoTracking(true)),
         held.tyres.then_some(Action::SetVehicleTyres(true)),
         held.invisible.then_some(Action::SetInvisible(true)),
         held.no_ragdoll.then_some(Action::SetNoRagdoll(true)),
         held.ignore_everyone.then_some(Action::SetIgnored(true)),
         held.no_collision.then_some(Action::SetNoCollision(true)),
+        held.flight.then_some(Action::SetFlight(true)),
         held.stamina.then_some(Action::RestoreStamina),
         held.seatbelt.then_some(Action::SetSeatbelt(true)),
         held.infinite_clip.then_some(Action::SetInfiniteClip(true)),
@@ -3651,7 +4009,10 @@ fn summarise(natives: &Natives) -> String {
         (natives.set_vehicle_dirt_level.is_some(), "dirt"),
         (natives.set_vehicle_alarm.is_some(), "alarm"),
         (natives.set_vehicle_undriveable.is_some(), "undriveable"),
-        (natives.set_ped_can_be_knocked_off_vehicle.is_some(), "seatbelt"),
+        (
+            natives.set_ped_can_be_knocked_off_vehicle.is_some(),
+            "seatbelt",
+        ),
         (natives.set_ped_into_vehicle.is_some(), "enter car"),
         (natives.get_closest_vehicle.is_some(), "closest car"),
         (natives.set_gravity_level.is_some(), "gravity"),
@@ -3661,9 +4022,15 @@ fn summarise(natives: &Natives) -> String {
         (natives.add_explosion.is_some(), "explosion"),
         (natives.set_ped_density.is_some(), "density"),
         (natives.set_ambient_ped_density.is_some(), "ambient density"),
-        (natives.set_scenario_ped_density.is_some(), "scenario density"),
+        (
+            natives.set_scenario_ped_density.is_some(),
+            "scenario density",
+        ),
         (natives.get_waypoint_coords.is_some(), "waypoint"),
-        (natives.set_ped_infinite_ammo_clip.is_some(), "infinite clip"),
+        (
+            natives.set_ped_infinite_ammo_clip.is_some(),
+            "infinite clip",
+        ),
         (natives.stat_id_get_int.is_some(), "stat get"),
         (natives.stat_id_is_valid.is_some(), "stat valid"),
         (natives.get_inventory_id.is_some(), "inventory"),
@@ -3764,32 +4131,57 @@ impl Action {
             Action::TeleportSaved => "QUEUED TELEPORT TO SAVED".to_owned(),
             Action::JumpAhead(metres) => format!("QUEUED JUMP {metres:.0}M"),
             Action::SetInvincible(on) => {
-                if *on { "QUEUED HEALTH ON".to_owned() } else { "QUEUED HEALTH OFF".to_owned() }
+                if *on {
+                    "QUEUED HEALTH ON".to_owned()
+                } else {
+                    "QUEUED HEALTH OFF".to_owned()
+                }
             }
             Action::SetPoliceIgnore(on) => {
-                if *on { "QUEUED POLICE IGNORE".to_owned() } else { "QUEUED POLICE WATCH".to_owned() }
+                if *on {
+                    "QUEUED POLICE IGNORE".to_owned()
+                } else {
+                    "QUEUED POLICE WATCH".to_owned()
+                }
             }
             Action::SetVehicleInvincible(on) => {
-                if *on { "QUEUED CAR INVINCIBLE".to_owned() } else { "QUEUED CAR DAMAGE".to_owned() }
+                if *on {
+                    "QUEUED CAR INVINCIBLE".to_owned()
+                } else {
+                    "QUEUED CAR DAMAGE".to_owned()
+                }
             }
             Action::SetVehicleNoTracking(on) => {
-                if *on { "QUEUED NO TRACKING".to_owned() } else { "QUEUED TRACKABLE".to_owned() }
+                if *on {
+                    "QUEUED NO TRACKING".to_owned()
+                } else {
+                    "QUEUED TRACKABLE".to_owned()
+                }
             }
             Action::SetVehicleTyres(on) => {
-                if *on { "QUEUED STRONG TYRES".to_owned() } else { "QUEUED NORMAL TYRES".to_owned() }
+                if *on {
+                    "QUEUED STRONG TYRES".to_owned()
+                } else {
+                    "QUEUED NORMAL TYRES".to_owned()
+                }
             }
             Action::RefillHealth => "QUEUED REFILL".to_owned(),
             Action::RepairVehicle => "QUEUED REPAIR".to_owned(),
             Action::ProbeCash => "QUEUED CASH PROBE".to_owned(),
+            Action::IncreaseMoney(amount) => format!("QUEUED CASH +${amount}"),
             Action::PanicReset => "QUEUED PANIC RESET".to_owned(),
             Action::FunState => "QUEUED FUN PRESET".to_owned(),
             Action::BringVehicle => "QUEUED BRING CAR".to_owned(),
             Action::VehicleToWaypoint => "QUEUED CAR TO WAYPOINT".to_owned(),
             Action::SelectWeapon(index) => {
-                let name = WEAPONS.get(*index as usize).map_or("?", |(label, _)| *label);
+                let name = WEAPONS
+                    .get(*index as usize)
+                    .map_or("?", |(label, _)| *label);
                 format!("QUEUED WEAPON {name}")
             }
             Action::SuperJump => "QUEUED SUPER JUMP".to_owned(),
+            Action::SetFlight(on) => queued(*on, "FLIGHT ON", "FLIGHT OFF"),
+            Action::FlightMove => "QUEUED FLIGHT UPDATE".to_owned(),
             Action::ClockTime(hour, minute) => format!("QUEUED TIME {hour:02}:{minute:02}"),
             Action::SetInvisible(on) => queued(*on, "INVISIBLE", "VISIBLE"),
             Action::SetNoRagdoll(on) => queued(*on, "NO RAGDOLL", "RAGDOLL"),
@@ -3887,6 +4279,7 @@ pub fn hold(hold: Hold) -> bool {
         Hold::NoRagdoll => held.no_ragdoll,
         Hold::IgnoreEveryone => held.ignore_everyone,
         Hold::NoCollision => held.no_collision,
+        Hold::Flight => held.flight,
         Hold::Stamina => held.stamina,
         Hold::Seatbelt => held.seatbelt,
         Hold::InfiniteClip => held.infinite_clip,
@@ -3924,6 +4317,12 @@ pub fn set_hold(hold: Hold, on: bool) -> String {
             Hold::NoRagdoll => held.no_ragdoll = on,
             Hold::IgnoreEveryone => held.ignore_everyone = on,
             Hold::NoCollision => held.no_collision = on,
+            Hold::Flight => {
+                held.flight = on;
+                if !on {
+                    FLIGHT_INPUT.store(0, Ordering::Relaxed);
+                }
+            }
             Hold::Stamina => held.stamina = on,
             Hold::Seatbelt => held.seatbelt = on,
             Hold::InfiniteClip => held.infinite_clip = on,
@@ -3958,6 +4357,8 @@ pub fn set_hold(hold: Hold, on: bool) -> String {
         (Hold::IgnoreEveryone, false) => "EVERYONE SEES YOU".to_owned(),
         (Hold::NoCollision, true) => "NO COLLISION".to_owned(),
         (Hold::NoCollision, false) => "COLLISION ON".to_owned(),
+        (Hold::Flight, true) => "FLIGHT ON (WASD, SPACE, CTRL)".to_owned(),
+        (Hold::Flight, false) => "FLIGHT OFF".to_owned(),
         (Hold::Stamina, true) => "STAMINA: ENDLESS".to_owned(),
         (Hold::Stamina, false) => "STAMINA: NORMAL".to_owned(),
         (Hold::Seatbelt, true) => "SEATBELT ON".to_owned(),
@@ -3999,6 +4400,7 @@ fn hold_action(hold: Hold, on: bool) -> Action {
         Hold::NoRagdoll => Action::SetNoRagdoll(on),
         Hold::IgnoreEveryone => Action::SetIgnored(on),
         Hold::NoCollision => Action::SetNoCollision(on),
+        Hold::Flight => Action::SetFlight(on),
         Hold::Stamina => Action::RestoreStamina,
         Hold::Seatbelt => Action::SetSeatbelt(on),
         Hold::InfiniteClip => Action::SetInfiniteClip(on),
@@ -4012,6 +4414,12 @@ fn hold_action(hold: Hold, on: bool) -> Action {
         Hold::StuntJumps => Action::SetStuntJumps(on),
         Hold::ClockPaused => Action::ClockPause(on),
     }
+}
+
+/// Sets the directional input sampled by the overlay's key watcher.
+#[cfg(windows)]
+pub fn set_flight_input(input: u32) {
+    FLIGHT_INPUT.store(input, Ordering::Relaxed);
 }
 
 /// The cash last set or read, or `None` until an amount has been applied.
@@ -4142,6 +4550,43 @@ pub fn saved_position() -> Option<(f32, f32, f32)> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn inventory_id_result_distinguishes_empty_and_invalid_results() {
+        assert_eq!(inventory_id_result(42), InventoryIdResult::Ready(42));
+        assert_eq!(inventory_id_result(0), InventoryIdResult::NotReady);
+        assert_eq!(
+            inventory_id_result(0xffff_ffff_c000_0003),
+            InventoryIdResult::Invalid(-1_073_741_821)
+        );
+    }
+
+    #[test]
+    fn cash_increase_requires_a_bounded_step_and_exact_stat_change() {
+        assert_eq!(checked_cash_target(20_000, 1_000), Some(21_000));
+        assert_eq!(checked_cash_target(-1, 1_000), None);
+        assert_eq!(checked_cash_target(20_000, 1_500), None);
+        assert_eq!(checked_cash_target(i32::MAX, 1_000), None);
+
+        let before = [(0, 20_000), (0x1234, 50_000)];
+        assert_eq!(
+            exact_cash_stat_increase(&before, &[(0, 21_000), (0x1234, 50_000)], 1_000),
+            Some((0, 21_000))
+        );
+        assert_eq!(
+            exact_cash_stat_increase(&before, &[(0, 20_000), (0x1234, 51_000)], 1_000),
+            Some((0x1234, 51_000))
+        );
+        assert_eq!(
+            exact_cash_stat_increase(&before, &[(0, 21_000), (0x1234, 51_000)], 1_000),
+            None
+        );
+        assert_eq!(
+            exact_cash_stat_increase(&before, &[(0, 20_500), (0x1234, 50_000)], 1_000),
+            None
+        );
+    }
+
     #[test]
     fn joaat_matches_the_reference_values() {
         // Pinned against an independent Python implementation of the same
@@ -4230,6 +4675,10 @@ mod tests {
             Action::RefillHealth,
             Action::RepairVehicle,
             Action::ProbeCash,
+            Action::IncreaseMoney(5_000),
+            Action::SetFlight(true),
+            Action::SetFlight(false),
+            Action::FlightMove,
             Action::ClockTime(12, 0),
             Action::SetInvisible(true),
             Action::SetNoRagdoll(true),
@@ -4285,5 +4734,25 @@ mod tests {
         assert!(Action::Wanted(0).describe().contains("WANTED"));
         assert!(Action::WeatherSet(5).describe().contains("RAIN"));
         assert!(Action::JumpAhead(10.0).describe().contains("JUMP"));
+        assert!(Action::IncreaseMoney(5_000).describe().contains("+$5000"));
+        assert!(Action::SetFlight(true).describe().contains("FLIGHT ON"));
+    }
+
+    #[test]
+    fn flight_velocity_uses_normalized_direction_and_vertical_controls() {
+        assert_eq!(
+            flight_velocity((0.0, 1.0), FLIGHT_FORWARD | FLIGHT_UP, 8.0),
+            Some((0.0, 8.0, 8.0))
+        );
+        assert_eq!(
+            flight_velocity((0.0, 1.0), FLIGHT_FORWARD | FLIGHT_RIGHT, 8.0),
+            Some((5.656854, 5.656854, 0.0))
+        );
+        assert_eq!(
+            flight_velocity((0.0, 1.0), FLIGHT_DOWN, 8.0),
+            Some((0.0, 0.0, -8.0))
+        );
+        assert_eq!(flight_velocity((0.0, 0.0), FLIGHT_FORWARD, 8.0), None);
+        assert_eq!(flight_velocity((0.0, 1.0), FLIGHT_FORWARD, f32::NAN), None);
     }
 }
