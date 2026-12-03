@@ -36,8 +36,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows_core::{Interface, PCWSTR};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    VK_1, VK_2, VK_3, VK_4, VK_5, VK_6, VK_7, VK_8, VK_9, VK_BACK, VK_DOWN, VK_ESCAPE,
-    VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+    VK_1, VK_2, VK_3, VK_4, VK_5, VK_6, VK_7, VK_8, VK_9, VK_BACK, VK_DOWN, VK_ESCAPE, VK_F4,
+    VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -286,7 +286,11 @@ impl Pen {
             let old = SelectObject(self.dc, font.into());
             let mut extent = SIZE::default();
             let _ = GetTextExtentPoint32W(self.dc, &wide, &mut extent);
-            let x = if words.right { words.x - extent.cx } else { words.x };
+            let x = if words.right {
+                words.x - extent.cx
+            } else {
+                words.x
+            };
             std::ptr::write_bytes(self.bits, 0, (self.w * self.h * 4) as usize);
             let _ = TextOutW(self.dc, x, words.y, &wide);
             let _ = GdiFlush();
@@ -455,12 +459,13 @@ pub(crate) enum Page {
     Favorites,
     CheatTestA,
     CheatTestB,
+    SlotNames,
 }
 
 impl Page {
     /// Every page: the tests walk it, and the menu stores the page to reopen
     /// on by its index.
-    const ALL: [Page; 21] = [
+    const ALL: [Page; 22] = [
         Page::Home,
         Page::Player,
         Page::Abilities,
@@ -482,6 +487,7 @@ impl Page {
         Page::Favorites,
         Page::CheatTestA,
         Page::CheatTestB,
+        Page::SlotNames,
     ];
 
     /// The pages the number keys jump to.
@@ -520,6 +526,7 @@ impl Page {
             Page::Favorites => "Favourites",
             Page::CheatTestA => "Cheat test 1-8",
             Page::CheatTestB => "Cheat test 9-16",
+            Page::SlotNames => "Name bookmarks",
         }
     }
 
@@ -558,6 +565,8 @@ impl Page {
                 Line::Slider("Run speed", Slider::MoveRate),
                 Line::Slider("Accuracy", Slider::Accuracy),
                 Line::Do("Super jump", Ask::SuperJump),
+                Line::Toggle("Flight", Hold::Flight),
+                Line::Slider("Flight speed", Slider::FlightSpeed),
             ],
             Page::Vehicle => &[
                 Line::Toggle("Vehicle invincible", Hold::VehicleInvincible),
@@ -607,8 +616,10 @@ impl Page {
                 Line::Do("Spawn vehicle 9", Ask::Vehicle(8)),
             ],
             Page::Money => &[
+                Line::Slider("Increase amount", Slider::CashIncrease),
+                Line::Do("Increase spendable cash", Ask::IncreaseCash),
                 Line::Do("Probe cash rows", Ask::ProbeCash),
-                Line::Readout("Cash (stat, read)", Readout::Cash),
+                Line::Readout("Spendable total", Readout::Cash),
             ],
             Page::World => &[
                 Line::Slider("Hour", Slider::Hour),
@@ -647,6 +658,7 @@ impl Page {
                 Line::Do("Load slot 4", Ask::LoadSlot(4)),
                 Line::Do("Load slot 5", Ask::LoadSlot(5)),
                 Line::Page("Save to a slot", Page::SlotSave),
+                Line::Page("Rename bookmarks", Page::SlotNames),
             ],
             Page::SlotSave => &[
                 Line::Do("Save slot 1", Ask::SaveSlot(1)),
@@ -716,6 +728,13 @@ impl Page {
                 Line::Do("Run cheat 15", Ask::Probe(15)),
                 Line::Do("Run cheat 16", Ask::Probe(16)),
             ],
+            Page::SlotNames => &[
+                Line::Setting("Name slot 1", Setting::RenameSlot(0)),
+                Line::Setting("Name slot 2", Setting::RenameSlot(1)),
+                Line::Setting("Name slot 3", Setting::RenameSlot(2)),
+                Line::Setting("Name slot 4", Setting::RenameSlot(3)),
+                Line::Setting("Name slot 5", Setting::RenameSlot(4)),
+            ],
         }
     }
 }
@@ -754,6 +773,7 @@ enum Ask {
     ResetConfig,
     Probe(u32),
     ProbeCash,
+    IncreaseCash,
     PanicReset,
     FunState,
     BringVehicle,
@@ -768,6 +788,7 @@ enum Setting {
     SpawnDistance,
     SpawnInside,
     SpawnInvincible,
+    RenameSlot(usize),
 }
 
 /// What is shown at a row's right.
@@ -814,7 +835,10 @@ enum Readout {
 
 /// Rows that ask twice before they run.
 fn destructive(ask: Ask) -> bool {
-    matches!(ask, Ask::ExplodeVehicle | Ask::ClearArea | Ask::ExplosionAhead)
+    matches!(
+        ask,
+        Ask::ExplodeVehicle | Ask::ClearArea | Ask::ExplosionAhead
+    )
 }
 
 /// The quick keys that work with the menu closed.
@@ -854,19 +878,47 @@ pub(crate) fn start_key_watcher(get_async_key_state: unsafe extern "system" fn(i
         let _ = std::thread::Builder::new()
             .name("mod menu keys".into())
             .spawn(move || {
-                const WATCHED: [u16; 22] = [
-                    VK_F4, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_BACK, VK_ESCAPE,
-                    VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_1, VK_2, VK_3, VK_4, VK_5, VK_6,
-                    VK_7, VK_8, VK_9,
+                let mut watched = vec![
+                    VK_F4, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_BACK, VK_ESCAPE, VK_F5,
+                    VK_F6, VK_F7, VK_F8, VK_F9, VK_1, VK_2, VK_3, VK_4, VK_5, VK_6, VK_7, VK_8,
+                    VK_9,
                 ];
-                let mut was = [false; WATCHED.len()];
+                watched.extend(0x30..=0x39);
+                watched.extend(0x41..=0x5A);
+                watched.push(0x20);
+                watched.sort_unstable();
+                watched.dedup();
+                let mut was = vec![false; watched.len()];
                 loop {
                     std::thread::sleep(Duration::from_millis(10));
                     let ours = focused();
-                    for (i, &vk) in WATCHED.iter().enumerate() {
+                    let flight_input = if ours && !MOD_MENU_OPEN.load(Ordering::Relaxed) {
+                        [
+                            (0x57, actions::FLIGHT_FORWARD),
+                            (0x53, actions::FLIGHT_BACKWARD),
+                            (0x41, actions::FLIGHT_LEFT),
+                            (0x44, actions::FLIGHT_RIGHT),
+                            (0x20, actions::FLIGHT_UP),
+                            (0x11, actions::FLIGHT_DOWN),
+                        ]
+                        .into_iter()
+                        .fold(0, |input, (vk, bit)| {
+                            // SAFETY: direct call to real `user32!GetAsyncKeyState`.
+                            if unsafe { get_async_key_state(vk) } < 0 {
+                                input | bit
+                            } else {
+                                input
+                            }
+                        })
+                    } else {
+                        0
+                    };
+                    actions::set_flight_input(flight_input);
+                    for (i, &vk) in watched.iter().enumerate() {
                         // SAFETY: direct call to real `user32!GetAsyncKeyState`.
                         let down = ours && unsafe { get_async_key_state(i32::from(vk)) } < 0;
-                        if down && !was[i] {
+                        let text_key = vk == 0x20 || (0x30..=0x5A).contains(&vk);
+                        if down && !was[i] && (!text_key || MOD_MENU_OPEN.load(Ordering::Relaxed)) {
                             MOD_KEYS.lock().unwrap_or_else(|e| e.into_inner()).push(vk);
                         }
                         was[i] = down;
@@ -884,6 +936,7 @@ struct ModMenu {
     said: (String, Option<Instant>),
     /// A destructive row waiting for a second Enter, and when it asked.
     confirm: Option<(usize, Instant)>,
+    rename: Option<(usize, String)>,
     painted: Option<View>,
     buffers: Option<Buffers>,
     failed: bool,
@@ -896,6 +949,7 @@ impl ModMenu {
             at: 0,
             said: (String::new(), None),
             confirm: None,
+            rename: None,
             painted: None,
             buffers: None,
             failed: false,
@@ -996,6 +1050,9 @@ impl ModMenu {
                     }
                     Ask::Probe(n) => actions::ask(Action::CheatProbe(n)),
                     Ask::ProbeCash => actions::ask(Action::ProbeCash),
+                    Ask::IncreaseCash => {
+                        actions::ask(Action::IncreaseMoney(crate::config::get().cash_increase))
+                    }
                     Ask::PanicReset => actions::ask(Action::PanicReset),
                     Ask::FunState => actions::ask(Action::FunState),
                     Ask::BringVehicle => actions::ask(Action::BringVehicle),
@@ -1018,13 +1075,26 @@ impl ModMenu {
                         let config = crate::config::get();
                         let on = !config.spawn_inside;
                         crate::config::update(|c| c.spawn_inside = on);
-                        if on { "SPAWN INSIDE ON".to_owned() } else { "SPAWN INSIDE OFF".to_owned() }
+                        if on {
+                            "SPAWN INSIDE ON".to_owned()
+                        } else {
+                            "SPAWN INSIDE OFF".to_owned()
+                        }
                     }
                     Setting::SpawnInvincible => {
                         let config = crate::config::get();
                         let on = !config.spawn_invincible;
                         crate::config::update(|c| c.spawn_invincible = on);
-                        if on { "SPAWN INVINCIBLE ON".to_owned() } else { "SPAWN INVINCIBLE OFF".to_owned() }
+                        if on {
+                            "SPAWN INVINCIBLE ON".to_owned()
+                        } else {
+                            "SPAWN INVINCIBLE OFF".to_owned()
+                        }
+                    }
+                    Setting::RenameSlot(index) => {
+                        let name = crate::config::get().slot_names[index].clone();
+                        self.rename = Some((index, name));
+                        "TYPE NAME; ENTER SAVES, ESC CANCELS".to_owned()
                     }
                 };
                 self.say(said);
@@ -1055,6 +1125,7 @@ impl ModMenu {
                     Slider::MoveRate => {
                         actions::ask(Action::SetMoveRate(crate::config::get().move_rate))
                     }
+                    Slider::FlightSpeed => "FLIGHT SPEED SET".to_owned(),
                     Slider::Gravity => {
                         actions::ask(Action::SetGravity(crate::config::get().gravity))
                     }
@@ -1064,6 +1135,7 @@ impl ModMenu {
                     Slider::Density => {
                         actions::ask(Action::SetDensity(crate::config::get().density))
                     }
+                    Slider::CashIncrease => "INCREASE AMOUNT SET".to_owned(),
                 };
                 self.say(said);
             }
@@ -1085,7 +1157,11 @@ impl ModMenu {
                 crate::config::update(|c| c.spawn_distance = distance);
                 format!("SPAWN {distance:.0}M")
             }
-            Line::Setting(..) | Line::Do(..) | Line::Toggle(..) | Line::Page(..) | Line::Readout(..) => {
+            Line::Setting(..)
+            | Line::Do(..)
+            | Line::Toggle(..)
+            | Line::Page(..)
+            | Line::Readout(..) => {
                 return;
             }
             Line::Slider(_, slider) => match slider {
@@ -1101,8 +1177,8 @@ impl ModMenu {
                 }
                 Slider::Weather => {
                     let count = actions::weather_info().map_or(9, |(_, count)| count) as isize;
-                    let now = actions::weather_info().map_or(0, |(forced, _)| forced.max(0))
-                        as isize;
+                    let now =
+                        actions::weather_info().map_or(0, |(forced, _)| forced.max(0)) as isize;
                     let next = if count <= 0 {
                         0
                     } else {
@@ -1128,6 +1204,12 @@ impl ModMenu {
                     crate::config::update(|c| c.move_rate = rate);
                     actions::ask(Action::SetMoveRate(rate))
                 }
+                Slider::FlightSpeed => {
+                    let speed =
+                        crate::config::step_flight_speed(crate::config::get().flight_speed, step);
+                    crate::config::update(|c| c.flight_speed = speed);
+                    format!("FLIGHT SPEED {speed}")
+                }
                 Slider::Gravity => {
                     let now = crate::config::get().gravity as isize;
                     let level = (now + step).rem_euclid(4) as i32;
@@ -1146,6 +1228,12 @@ impl ModMenu {
                     crate::config::update(|c| c.density = value);
                     actions::ask(Action::SetDensity(value))
                 }
+                Slider::CashIncrease => {
+                    let amount =
+                        crate::config::step_cash_increase(crate::config::get().cash_increase, step);
+                    crate::config::update(|c| c.cash_increase = amount);
+                    format!("INCREASE +${amount}")
+                }
             },
         };
         self.say(said);
@@ -1157,8 +1245,9 @@ impl ModMenu {
         match what {
             Readout::Position => actions::raw_position()
                 .map_or_else(dash, |p| format!("{:.0}, {:.0}, {:.0}", p[0], p[1], p[2])),
-            Readout::Time => actions::clock_time()
-                .map_or_else(dash, |(h, m, _)| format!("{h:02}:{m:02}")),
+            Readout::Time => {
+                actions::clock_time().map_or_else(dash, |(h, m, _)| format!("{h:02}:{m:02}"))
+            }
             Readout::Weather => actions::weather_info()
                 .and_then(|(forced, _)| {
                     if forced < 0 {
@@ -1168,8 +1257,7 @@ impl ModMenu {
                     }
                 })
                 .map_or_else(dash, str::to_owned),
-            Readout::Wanted => actions::wanted_level()
-                .map_or_else(dash, |w| w.to_string()),
+            Readout::Wanted => actions::wanted_level().map_or_else(dash, |w| w.to_string()),
             Readout::Fps => {
                 let fps = f64::from(FPS_TENTHS.load(Ordering::Relaxed)) / 10.0;
                 if fps <= 0.0 {
@@ -1218,28 +1306,52 @@ impl ModMenu {
     /// The page as the painter needs it.
     fn view(&self) -> View {
         let page = self.page();
-        let footer = match &self.said {
-            (text, Some(when))
-                if !text.is_empty() && when.elapsed() < SAID_FOR =>
-            {
-                text.clone()
+        let footer = if let Some((_, name)) = &self.rename {
+            format!("NAME: {name}_ | ENTER SAVE | ESC CANCEL")
+        } else {
+            match &self.said {
+                (text, Some(when)) if !text.is_empty() && when.elapsed() < SAID_FOR => text.clone(),
+                _ => format!("v{} ready", actions::VERSION),
             }
-            _ => format!("v{} ready", actions::VERSION),
         };
+        let config = crate::config::get();
         let rows = page
             .lines()
             .iter()
             .map(|line| match *line {
                 Line::Page(label, _) => (label.to_owned(), Right::Page),
+                Line::Do(_, Ask::LoadSlot(n)) if (1..=crate::config::SLOTS as i32).contains(&n) => {
+                    (
+                        format!("Load {}", config.slot_names[n as usize - 1]),
+                        Right::Nothing,
+                    )
+                }
+                Line::Do(_, Ask::SaveSlot(n)) if (1..=crate::config::SLOTS as i32).contains(&n) => {
+                    (
+                        format!("Save {}", config.slot_names[n as usize - 1]),
+                        Right::Nothing,
+                    )
+                }
                 Line::Do(label, _) => (label.to_owned(), Right::Nothing),
                 Line::Toggle(label, hold) => (label.to_owned(), Right::Toggle(actions::hold(hold))),
                 Line::Slider(label, slider) => {
                     (label.to_owned(), Right::Value(slider_value(slider)))
                 }
-                Line::Readout(label, what) => {
-                    (label.to_owned(), Right::Shown(Self::readout(what)))
+                Line::Readout(label, what) => (label.to_owned(), Right::Shown(Self::readout(what))),
+                Line::Setting(label, Setting::RenameSlot(index)) => {
+                    let name = self
+                        .rename
+                        .as_ref()
+                        .filter(|(editing, _)| *editing == index)
+                        .map_or_else(
+                            || config.slot_names[index].clone(),
+                            |(_, name)| name.clone(),
+                        );
+                    (label.to_owned(), Right::Value(name))
                 }
-                Line::Setting(label, setting) => (label.to_owned(), Right::Value(setting_value(setting))),
+                Line::Setting(label, setting) => {
+                    (label.to_owned(), Right::Value(setting_value(setting)))
+                }
             })
             .collect();
         View {
@@ -1281,6 +1393,10 @@ impl ModMenu {
                 }
                 continue;
             }
+            if self.rename.is_some() {
+                self.rename_key(vk);
+                continue;
+            }
             match vk {
                 VK_ESCAPE => self.hide(),
                 VK_BACK => {
@@ -1319,6 +1435,7 @@ impl ModMenu {
     /// Closes the menu and remembers the page.
     fn hide(&mut self) {
         MOD_MENU_OPEN.store(false, Ordering::Relaxed);
+        self.rename = None;
         self.said.0.clear();
         if let Some(page) = self.stack.last()
             && let Some(index) = Page::ALL.iter().position(|candidate| candidate == page)
@@ -1333,6 +1450,44 @@ impl ModMenu {
             self.stack = vec![Page::Home, page];
             self.at = 0;
             self.said.0.clear();
+        }
+    }
+
+    fn rename_key(&mut self, vk: u16) {
+        match vk {
+            VK_ESCAPE => {
+                self.rename = None;
+                self.say("RENAME CANCELLED".to_owned());
+            }
+            VK_RETURN => {
+                let Some((index, name)) = self.rename.take() else {
+                    return;
+                };
+                if name.trim().is_empty() {
+                    self.rename = Some((index, name));
+                    self.say("NAME CANNOT BE EMPTY".to_owned());
+                    return;
+                }
+                crate::config::update(|config| config.slot_names[index] = name.clone());
+                self.say(format!("BOOKMARK {} RENAMED", index + 1));
+            }
+            VK_BACK => {
+                if let Some((_, name)) = self.rename.as_mut() {
+                    name.pop();
+                }
+            }
+            0x20 => self.append_name_char(' '),
+            0x30..=0x39 => self.append_name_char(vk as u8 as char),
+            0x41..=0x5A => self.append_name_char((vk as u8 as char).to_ascii_lowercase()),
+            _ => {}
+        }
+    }
+
+    fn append_name_char(&mut self, ch: char) {
+        if let Some((_, name)) = self.rename.as_mut()
+            && name.len() < 20
+        {
+            name.push(ch);
         }
     }
 
@@ -1438,7 +1593,9 @@ impl ModMenu {
 fn slider_value(slider: Slider) -> String {
     match slider {
         Slider::Wanted => actions::wanted_level().map_or("?".to_owned(), |w| w.to_string()),
-        Slider::Hour => actions::clock_time().map_or("?".to_owned(), |(h, _, _)| format!("{h:02}:00")),
+        Slider::Hour => {
+            actions::clock_time().map_or("?".to_owned(), |(h, _, _)| format!("{h:02}:00"))
+        }
         Slider::Weather => actions::weather_info()
             .and_then(|(forced, _)| {
                 if forced < 0 {
@@ -1451,9 +1608,11 @@ fn slider_value(slider: Slider) -> String {
         Slider::MaxWanted => crate::config::get().max_wanted.to_string(),
         Slider::Accuracy => crate::config::get().accuracy.to_string(),
         Slider::MoveRate => format!("{:.1}x", crate::config::get().move_rate),
+        Slider::FlightSpeed => crate::config::get().flight_speed.to_string(),
         Slider::Gravity => crate::config::get().gravity.to_string(),
         Slider::TimeScale => format!("{:.1}x", crate::config::get().time_scale),
         Slider::Density => format!("{:.1}", crate::config::get().density),
+        Slider::CashIncrease => format!("+${}", crate::config::get().cash_increase),
     }
 }
 
@@ -1464,6 +1623,7 @@ fn setting_value(setting: Setting) -> String {
         Setting::SpawnDistance => format!("{:.0} m", config.spawn_distance),
         Setting::SpawnInside => if config.spawn_inside { "ON" } else { "OFF" }.to_owned(),
         Setting::SpawnInvincible => if config.spawn_invincible { "ON" } else { "OFF" }.to_owned(),
+        Setting::RenameSlot(index) => config.slot_names[index].clone(),
     }
 }
 
@@ -1520,7 +1680,17 @@ fn paint(view: &View, format: DXGI_FORMAT, scale: u32, pitch: usize) -> Option<V
             },
         )
     };
-    say(&mut c, "Victory", s(PAD), s(8), s(34), true, white, 1.0, false);
+    say(
+        &mut c,
+        "Victory",
+        s(PAD),
+        s(8),
+        s(34),
+        true,
+        white,
+        1.0,
+        false,
+    );
     say(
         &mut c,
         view.title,
@@ -1553,12 +1723,7 @@ fn paint(view: &View, format: DXGI_FORMAT, scale: u32, pitch: usize) -> Option<V
             // A glow band, strongest on the left, and the rose bar.
             for yy in y..y + s(ROW) {
                 for x in 0..w as i32 {
-                    c.blend(
-                        x,
-                        yy,
-                        rgb(ROSE),
-                        0.30 * (1.0 - x as f32 / w as f32) + 0.06,
-                    );
+                    c.blend(x, yy, rgb(ROSE), 0.30 * (1.0 - x as f32 / w as f32) + 0.06);
                 }
             }
             c.round_rect(
@@ -1733,7 +1898,11 @@ impl GpuCtx {
         let mut allocators = Vec::with_capacity(UPLOADS);
         for _ in 0..UPLOADS {
             // SAFETY: live D3D12 device.
-            let alloc = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()? };
+            let alloc = unsafe {
+                device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                    .ok()?
+            };
             allocators.push(alloc);
         }
         // SAFETY: creating one direct command list and closing it immediately.
@@ -1851,9 +2020,14 @@ impl Overlay {
             }
         }
 
-        let recorded =
-            self.menu
-                .record_copy(&gpu.device, &gpu.list, back, (width, height), format, gpu.slot);
+        let recorded = self.menu.record_copy(
+            &gpu.device,
+            &gpu.list,
+            back,
+            (width, height),
+            format,
+            gpu.slot,
+        );
 
         // SAFETY: `gpu.list` is open; close it before submitting (or discarding).
         if unsafe { gpu.list.Close() }.is_err() || !recorded {
@@ -1919,8 +2093,12 @@ mod tests {
             assert!(lines.len() <= MAX_ROWS, "{} has too many rows", page.name());
             for line in lines {
                 let label = match *line {
-                    Line::Page(l, _) | Line::Do(l, _) | Line::Toggle(l, _) | Line::Slider(l, _)
-                    | Line::Setting(l, _) | Line::Readout(l, _) => l,
+                    Line::Page(l, _)
+                    | Line::Do(l, _)
+                    | Line::Toggle(l, _)
+                    | Line::Slider(l, _)
+                    | Line::Setting(l, _)
+                    | Line::Readout(l, _) => l,
                 };
                 assert!(label.len() <= 30, "label too long: {label}");
                 match *line {
@@ -1938,17 +2116,27 @@ mod tests {
         let player: Vec<&str> = Page::Player.lines().iter().map(label).collect();
         let vehicle: Vec<&str> = Page::Vehicle.lines().iter().map(label).collect();
         let money: Vec<&str> = Page::Money.lines().iter().map(label).collect();
+        let slots: Vec<&str> = Page::Slots.lines().iter().map(label).collect();
+        let names: Vec<&str> = Page::SlotNames.lines().iter().map(label).collect();
         assert!(player.contains(&"Invincible"));
         assert!(player.contains(&"Police ignore you"));
         assert!(vehicle.contains(&"No tracking on cars"));
         assert!(vehicle.contains(&"Vehicle invincible"));
+        assert!(money.contains(&"Increase amount"));
+        assert!(money.contains(&"Increase spendable cash"));
         assert!(money.contains(&"Probe cash rows"));
+        assert!(slots.contains(&"Rename bookmarks"));
+        assert!(names.contains(&"Name slot 1"));
     }
 
     fn label(line: &Line) -> &'static str {
         match *line {
-            Line::Page(l, _) | Line::Do(l, _) | Line::Toggle(l, _) | Line::Slider(l, _)
-            | Line::Setting(l, _) | Line::Readout(l, _) => l,
+            Line::Page(l, _)
+            | Line::Do(l, _)
+            | Line::Toggle(l, _)
+            | Line::Slider(l, _)
+            | Line::Setting(l, _)
+            | Line::Readout(l, _) => l,
         }
     }
 
@@ -1962,7 +2150,9 @@ mod tests {
                 Line::Page(label, _) => (label.to_owned(), Right::Page),
                 Line::Do(label, _) => (label.to_owned(), Right::Nothing),
                 Line::Toggle(label, _) => (label.to_owned(), Right::Toggle(false)),
-                Line::Slider(label, slider) => (label.to_owned(), Right::Value(slider_value(slider))),
+                Line::Slider(label, slider) => {
+                    (label.to_owned(), Right::Value(slider_value(slider)))
+                }
                 Line::Setting(label, setting) => {
                     (label.to_owned(), Right::Value(setting_value(setting)))
                 }
@@ -1999,7 +2189,12 @@ mod tests {
                 .unwrap_or_else(|| panic!("{} did not paint", page.name()));
             let second = paint(&view, DXGI_FORMAT_B8G8R8A8_UNORM, 1000, pitch).unwrap_or_default();
             assert_eq!(first.len(), second.len());
-            assert_eq!(fnv(&first), fnv(&second), "{} is not deterministic", page.name());
+            assert_eq!(
+                fnv(&first),
+                fnv(&second),
+                "{} is not deterministic",
+                page.name()
+            );
             assert!(fnv(&first) != 0);
             hashes.push(fnv(&first));
         }
@@ -2099,10 +2294,7 @@ mod tests {
         menu.say("Cash $10,000".into());
         assert_eq!(menu.view().footer, "Cash $10,000");
         menu.said.1 = Some(Instant::now() - SAID_FOR - Duration::from_millis(1));
-        assert_eq!(
-            menu.view().footer,
-            format!("v{} ready", actions::VERSION)
-        );
+        assert_eq!(menu.view().footer, format!("v{} ready", actions::VERSION));
     }
 
     #[cfg(windows)]
@@ -2110,16 +2302,15 @@ mod tests {
     fn gpu_overlay_draws_the_panel_onto_the_back_buffer() {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
         use windows::Win32::Graphics::Direct3D12::{
-            D3D12CreateDevice, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC,
-            D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
-            D3D12_HEAP_TYPE_READBACK, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-            D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-            D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT,
-            D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION,
+            D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_HEAP_FLAG_NONE,
+            D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_DESC,
+            D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_PRESENT, D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION,
             D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12CreateDevice,
         };
         use windows::Win32::Graphics::Dxgi::Common::{
             DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -2204,7 +2395,10 @@ mod tests {
                 .expect("CreateCommittedResource(readback)");
             let readback = readback.unwrap();
 
-            let gpu = overlay.gpu.as_ref().expect("overlay GPU context initialized");
+            let gpu = overlay
+                .gpu
+                .as_ref()
+                .expect("overlay GPU context initialized");
             gpu.wait_all();
             gpu.allocators[0].Reset().expect("Reset allocator");
             gpu.list
@@ -2246,7 +2440,8 @@ mod tests {
                 bottom: box_h,
                 back: 1,
             };
-            gpu.list.CopyTextureRegion(&dst, 0, 0, 0, &src, Some(&region));
+            gpu.list
+                .CopyTextureRegion(&dst, 0, 0, 0, &src, Some(&region));
             gpu.list.Close().expect("Close readback list");
             let cmd: ID3D12CommandList = gpu.list.cast().unwrap();
             queue.ExecuteCommandLists(&[Some(cmd)]);
